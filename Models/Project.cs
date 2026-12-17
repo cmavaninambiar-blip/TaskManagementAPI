@@ -1,0 +1,10 @@
+﻿namespace TaskManagementAPI.Models
+{
+    public class Project
+    {
+        public int Pro_Id { get; set; }
+        public string Pro_Name { get; set; } = string.Empty;
+        public DateTime? StartDate { get; set; }
+        public DateTime? EndDate { get; set; }
+    }
+}
