@@ -1,4 +1,5 @@
-﻿namespace TaskManagementAPI.DTOs
+﻿
+namespace TaskManagementAPI.DTOs
 {
     public class TaskResponseDto
     {
@@ -8,5 +9,6 @@
         public DateTime? DueDate { get; set; }
         public string? Priority { get; set; }
         public int? Emp_Id { get; set; }
+        public int? AssignedToUserId { get; set; }
     }
 }

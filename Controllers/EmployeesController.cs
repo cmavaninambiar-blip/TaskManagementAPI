@@ -8,7 +8,7 @@ namespace TaskManagementAPI.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
-[Authorize]
+[Authorize(Roles = "Admin")]
 public class EmployeesController : ControllerBase
 {
     private readonly SqlConnection _connection;
@@ -171,12 +171,27 @@ public class EmployeesController : ControllerBase
     }
 
 
+
     [HttpDelete("{id}")]
     public IActionResult DeleteEmployee(int id)
     {
         try
         {
             _connection.Open();
+
+            string checkQuery = @"
+            SELECT COUNT(*)
+            FROM dbo.Tasks
+            WHERE Emp_Id = @Id
+            AND Status <> 'Completed'";
+
+            using SqlCommand checkCommand = new(checkQuery, _connection);
+            checkCommand.Parameters.AddWithValue("@Id", id);
+
+            int activeTasks = Convert.ToInt32(checkCommand.ExecuteScalar());
+
+            if (activeTasks > 0)
+                return Conflict("Cannot delete employee because active tasks are assigned to them.");
 
             string query = @"
             UPDATE dbo.Employee
@@ -199,6 +214,7 @@ public class EmployeesController : ControllerBase
                 _connection.Close();
         }
     }
+
 
 
     [HttpPut("{id}/restore")]

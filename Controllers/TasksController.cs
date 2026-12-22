@@ -13,12 +13,10 @@ namespace TaskManagementAPI.Controllers;
 [Authorize]
 public class TasksController : ControllerBase
 {
-    private readonly TaskService _taskService;
     private readonly SqlConnection _connection;
 
-    public TasksController(TaskService taskService, SqlConnection connection)
+    public TasksController(SqlConnection connection)
     {
-        _taskService = taskService;
         _connection = connection;
     }
 
@@ -36,7 +34,10 @@ public class TasksController : ControllerBase
             return true;
 
         using SqlCommand command = new SqlCommand(
-            "SELECT COUNT(1) FROM dbo.Employee WHERE Emp_Id = @EmpId",
+            @"SELECT COUNT(1)
+              FROM dbo.Employee
+              WHERE Emp_Id = @EmpId
+              AND IsDeleted = 0",
             _connection
         );
 
@@ -55,10 +56,23 @@ public class TasksController : ControllerBase
             _connection
         );
 
-        command.Parameters.AddWithValue(
-            "@UserId",
-            assignedToUserId.Value
+        command.Parameters.AddWithValue("@UserId", assignedToUserId.Value);
+
+        return Convert.ToInt32(command.ExecuteScalar()) > 0;
+    }
+
+    private bool TaskNameExists(string title)
+    {
+        using SqlCommand command = new SqlCommand(
+            @"SELECT COUNT(1)
+              FROM dbo.Tasks
+              WHERE LOWER(LTRIM(RTRIM(Task_Name))) =
+                    LOWER(LTRIM(RTRIM(@Title)))
+              AND IsDeleted = 0",
+            _connection
         );
+
+        command.Parameters.AddWithValue("@Title", title.Trim());
 
         return Convert.ToInt32(command.ExecuteScalar()) > 0;
     }
@@ -76,10 +90,14 @@ public class TasksController : ControllerBase
             _connection.Open();
 
             string query = @"
-                SELECT TaskId, Task_Name, Status, DueDate, Priority, Emp_Id
-                FROM dbo.Tasks
-                WHERE CreatedByUserId = @UserId
-                   OR AssignedToUserId = @UserId";
+            SELECT TaskId, Task_Name, Status, DueDate, Priority,
+                   Emp_Id, AssignedToUserId
+            FROM dbo.Tasks
+            WHERE IsDeleted = 0
+            AND (
+                CreatedByUserId = @UserId
+                OR AssignedToUserId = @UserId
+            )";
 
             using SqlCommand command = new SqlCommand(query, _connection);
             command.Parameters.AddWithValue("@UserId", userId);
@@ -102,7 +120,8 @@ public class TasksController : ControllerBase
                     ),
                     DueDate = reader.IsDBNull(3) ? null : reader.GetDateTime(3),
                     Priority = reader.IsDBNull(4) ? null : reader.GetString(4),
-                    Emp_Id = reader.IsDBNull(5) ? null : reader.GetInt32(5)
+                    Emp_Id = reader.IsDBNull(5) ? null : reader.GetInt32(5),
+                    AssignedToUserId = reader.IsDBNull(6) ? null : reader.GetInt32(6)
                 });
             }
 
@@ -125,24 +144,34 @@ public class TasksController : ControllerBase
         {
             _connection.Open();
 
+            if (TaskNameExists(taskDto.Title))
+                return Conflict("Task name already exists.");
+
             if (!EmployeeExists(taskDto.Emp_Id))
                 return BadRequest("Selected employee does not exist.");
 
             if (!AssignedUserExists(taskDto.AssignedToUserId))
                 return BadRequest("Assigned user does not exist.");
 
+            if (taskDto.AssignedToUserId.HasValue &&
+                taskDto.AssignedToUserId.Value != userId &&
+                !User.IsInRole("Admin"))
+            {
+                return Forbid();
+            }
+
             string query = @"
-                INSERT INTO dbo.Tasks
-                    (Task_Name, Emp_Id, Status, DueDate, Priority,
-                     CreatedByUserId, AssignedToUserId)
-                OUTPUT INSERTED.TaskId
-                VALUES
-                    (@Title, @EmpId, @Status, @DueDate, @Priority,
-                     @UserId, @AssignedToUserId)";
+            INSERT INTO dbo.Tasks
+                (Task_Name, Emp_Id, Status, DueDate, Priority,
+                 CreatedByUserId, AssignedToUserId)
+            OUTPUT INSERTED.TaskId
+            VALUES
+                (@Title, @EmpId, @Status, @DueDate, @Priority,
+                 @UserId, @AssignedToUserId)";
 
             using SqlCommand command = new SqlCommand(query, _connection);
 
-            command.Parameters.AddWithValue("@Title", taskDto.Title);
+            command.Parameters.AddWithValue("@Title", taskDto.Title.Trim());
             command.Parameters.AddWithValue(
                 "@EmpId",
                 taskDto.Emp_Id.HasValue ? taskDto.Emp_Id.Value : DBNull.Value
@@ -166,7 +195,7 @@ public class TasksController : ControllerBase
             return Ok(new TaskResponseDto
             {
                 Id = newId,
-                Title = taskDto.Title,
+                Title = taskDto.Title.Trim(),
                 IsCompleted = false,
                 DueDate = taskDto.DueDate,
                 Priority = taskDto.Priority,
@@ -203,7 +232,8 @@ public class TasksController : ControllerBase
                         DueDate = @DueDate,
                         Priority = @Priority,
                         Emp_Id = @EmpId
-                    WHERE TaskId = @Id"
+                    WHERE TaskId = @Id
+                    AND IsDeleted = 0"
                 : @"
                     UPDATE dbo.Tasks
                     SET Task_Name = @Title,
@@ -212,6 +242,7 @@ public class TasksController : ControllerBase
                         Priority = @Priority,
                         Emp_Id = @EmpId
                     WHERE TaskId = @Id
+                    AND IsDeleted = 0
                     AND (
                         CreatedByUserId = @UserId
                         OR AssignedToUserId = @UserId
@@ -266,11 +297,15 @@ public class TasksController : ControllerBase
 
             string query = isAdmin
                 ? @"
-                    DELETE FROM dbo.Tasks
-                    WHERE TaskId = @Id"
-                : @"
-                    DELETE FROM dbo.Tasks
+                    UPDATE dbo.Tasks
+                    SET IsDeleted = 1
                     WHERE TaskId = @Id
+                    AND IsDeleted = 0"
+                : @"
+                    UPDATE dbo.Tasks
+                    SET IsDeleted = 1
+                    WHERE TaskId = @Id
+                    AND IsDeleted = 0
                     AND (
                         CreatedByUserId = @UserId
                         OR AssignedToUserId = @UserId
@@ -303,164 +338,119 @@ public class TasksController : ControllerBase
         string? sortBy,
         string? sortOrder,
         int pageNumber = 1,
-        int pageSize = 5)
+        int pageSize = 5,
+        string? search = null)
     {
         if (!TryGetUserId(out int userId))
             return Unauthorized();
 
-        if (pageNumber < 1 || pageSize < 1 || 
-            pageSize > 100)
+        if (pageNumber < 1 || pageSize < 1 || pageSize > 100)
             return BadRequest("Invalid page number or page size.");
 
-        List<DatabaseTasksDto> tasks = new();
+        string normalizedStatus = status?.Trim().ToLowerInvariant() ?? "";
+        search = string.IsNullOrWhiteSpace(search) ? null : search.Trim();
+
+        string statusCondition = normalizedStatus switch
+        {
+            "" or "all" => "1 = 1",
+            "pending" => "T.Status = 'Pending'",
+            "completed" => "T.Status = 'Completed'",
+            "overdue" => "T.DueDate < CAST(GETDATE() AS DATE) AND T.Status <> 'Completed'",
+            _ => ""
+        };
+
+        if (statusCondition == "")
+            return BadRequest("Invalid status filter.");
 
         string sortColumn = sortBy?.ToLower() switch
         {
-            "task_name" => "Task_Name",
-            "status" => "Status",
-            "taskid" => "TaskId",
-            _ => "TaskId"
+            "task_name" => "T.Task_Name",
+            "status" => "T.Status",
+            "taskid" => "T.TaskId",
+            _ => "T.TaskId"
         };
 
         string sortDirection =
-            sortOrder?.ToUpper() == "DESC" ? "DESC" : "ASC"; 
+            sortOrder?.ToUpper() == "DESC" ? "DESC" : "ASC";
+
+        string searchCondition = @"
+        (@Search IS NULL
+        OR T.Task_Name LIKE @Search
+        OR CAST(T.TaskId AS NVARCHAR(20)) LIKE @Search)";
+
+        List<DatabaseTasksDto> tasks = new();
+
         try
         {
             _connection.Open();
-            string countQuery = @"
-                SELECT COUNT(*)
-                FROM dbo.Tasks
-                WHERE(
-                    CreatedByUserId=@UserId OR AssignedToUserId=@UserId)
-                    AND (@Status IS NULL OR Status=@Status)";
+
+            string countQuery = $@"
+            SELECT COUNT(*)
+            FROM dbo.Tasks T
+            WHERE T.IsDeleted = 0
+            AND (
+                T.CreatedByUserId = @UserId
+                OR T.AssignedToUserId = @UserId
+            )
+            AND ({statusCondition})
+            AND {searchCondition}";
+
             int totalRecords;
-            using (SqlCommand countCommand=new SqlCommand(countQuery,_connection))
+
+            using (SqlCommand countCommand = new SqlCommand(countQuery, _connection))
             {
                 countCommand.Parameters.AddWithValue("@UserId", userId);
-                countCommand.Parameters.AddWithValue("@Status", string.IsNullOrEmpty(status) ? DBNull.Value : status);
+                countCommand.Parameters.AddWithValue(
+                    "@Search",
+                    search == null ? DBNull.Value : $"%{search}%"
+                );
+
                 totalRecords = Convert.ToInt32(countCommand.ExecuteScalar());
             }
-        string query = $@"
-            SELECT Task_Name, TaskId, Emp_Id, Pro_Id, Status,DueDate, Priority
-            FROM dbo.Tasks
-            WHERE (
-                CreatedByUserId = @UserId
-                OR AssignedToUserId = @UserId
+
+            string query = $@"
+            SELECT T.Task_Name, T.TaskId, T.Emp_Id, T.Pro_Id,
+                   T.Status, T.DueDate, T.Priority
+            FROM dbo.Tasks T
+            WHERE T.IsDeleted = 0
+            AND (
+                T.CreatedByUserId = @UserId
+                OR T.AssignedToUserId = @UserId
             )
-            AND (@Status IS NULL OR Status = @Status)
+            AND ({statusCondition})
+            AND {searchCondition}
             ORDER BY {sortColumn} {sortDirection}
             OFFSET @Offset ROWS
             FETCH NEXT @PageSize ROWS ONLY";
 
-            using SqlCommand command = new SqlCommand(query, _connection);
-
-            command.Parameters.AddWithValue("@UserId", userId);
-            command.Parameters.AddWithValue(
-                "@Status",
-                string.IsNullOrEmpty(status) ? DBNull.Value : status
-            );
-            command.Parameters.AddWithValue(
-                "@Offset",
-                (pageNumber - 1) * pageSize
-            );
-            command.Parameters.AddWithValue("@PageSize", pageSize);
-
-            using SqlDataReader reader = command.ExecuteReader();
-
-            while (reader.Read())
+            using (SqlCommand command = new SqlCommand(query, _connection))
             {
-                tasks.Add(new DatabaseTasksDto
+                command.Parameters.AddWithValue("@UserId", userId);
+                command.Parameters.AddWithValue(
+                    "@Search",
+                    search == null ? DBNull.Value : $"%{search}%"
+                );
+                command.Parameters.AddWithValue(
+                    "@Offset",
+                    (pageNumber - 1) * pageSize
+                );
+                command.Parameters.AddWithValue("@PageSize", pageSize);
+
+                using SqlDataReader reader = command.ExecuteReader();
+
+                while (reader.Read())
                 {
-                    Task_Name = reader.GetString(0),
-                    TaskId = reader.GetInt32(1),
-                    EmpId = reader.IsDBNull(2) ? null : reader.GetInt32(2),
-                    Pro_Id = reader.IsDBNull(3) ? null : reader.GetInt32(3),
-                    Status = reader.IsDBNull(4) ? null : reader.GetString(4),
-                    DueDate = reader.IsDBNull(5) ? null : reader.GetDateTime(5),
-                    Priority = reader.IsDBNull(6) ? null : reader.GetString(6)
-                });
-            }
-
-            return Ok(new PaginatedTasksResponseDto
-            {
-                Tasks = tasks,
-                TotalRecords=totalRecords,
-                PageNumber=pageNumber,
-                PageSize=pageSize,
-                TotalPages=(int)Math.Ceiling((double)totalRecords/pageSize)
-            }); 
-
-        }
-        finally
-        {
-            if (_connection.State == System.Data.ConnectionState.Open)
-                _connection.Close();
-        }
-    }
-
-    [HttpGet("admin/all-tasks")]
-    [Authorize(Roles = "Admin")]
-    public IActionResult GetAllTasks(
-        string? status,
-        int pageNumber = 1,
-        int pageSize = 5)
-    {
-        if (pageNumber < 1 || pageSize < 1 || pageSize > 100)
-        {
-            return BadRequest("Invalid page number or page size");
-        }
-        List<DatabaseTasksDto> tasks = new();
-
-        try
-        {
-            _connection.Open();
-            string countQuery = @"
-                SELECT COUNT(*)
-                FROM dbo.Tasks
-                WHERE(@Status IS NULL OR Status =@Status)";
-            int totalRecords;
-            using (SqlCommand countCommand = new SqlCommand(countQuery, _connection))
-            { 
-                countCommand.Parameters.AddWithValue("@Status", string.IsNullOrEmpty(status) ? DBNull.Value : status);
-                totalRecords = Convert.ToInt32(countCommand.ExecuteScalar());
-            }
-
-            string query = @"
-                SELECT T.Task_Name,
-                T.TaskId, 
-                T.Emp_Id, 
-                T.Pro_Id, 
-                T.Status,
-                U.FullName,
-                T.DueDate,
-                T.Priority
-                FROM dbo.Tasks T 
-                LEFT JOIN dbo.Users U
-                ON T.AssignedToUserId=U.UserId
-                WHERE(@Status IS NULL OR T.Status=@Status)
-                ORDER BY T.TaskId
-                OFFSET @Offset ROWS
-                FETCH NEXT @PageSize Rows ONLY";
-
-            using SqlCommand command = new SqlCommand(query, _connection);
-            command.Parameters.AddWithValue("@Status", string.IsNullOrEmpty(status) ? DBNull.Value : status);
-            command.Parameters.AddWithValue("@Offset", (pageNumber - 1) * pageSize);
-            command.Parameters.AddWithValue("@PageSize", pageSize);
-            using SqlDataReader reader = command.ExecuteReader();
-
-            while (reader.Read())
-            {
-                tasks.Add(new DatabaseTasksDto
-                {
-                    Task_Name = reader.GetString(0),
-                    TaskId = reader.GetInt32(1),
-                    EmpId = reader.IsDBNull(2) ? null : reader.GetInt32(2),
-                    Pro_Id = reader.IsDBNull(3) ? null : reader.GetInt32(3),
-                    Status = reader.IsDBNull(4) ? null : reader.GetString(4),
-                    AssignedTo = reader.IsDBNull(5) ? null : reader.GetString(5),
-                    DueDate = reader.IsDBNull(6) ? null : reader.GetDateTime(6),
-                    Priority = reader.IsDBNull(7) ? null : reader.GetString(7)
-                });
+                    tasks.Add(new DatabaseTasksDto
+                    {
+                        Task_Name = reader.GetString(0),
+                        TaskId = reader.GetInt32(1),
+                        EmpId = reader.IsDBNull(2) ? null : reader.GetInt32(2),
+                        Pro_Id = reader.IsDBNull(3) ? null : reader.GetInt32(3),
+                        Status = reader.IsDBNull(4) ? null : reader.GetString(4),
+                        DueDate = reader.IsDBNull(5) ? null : reader.GetDateTime(5),
+                        Priority = reader.IsDBNull(6) ? null : reader.GetString(6)
+                    });
+                }
             }
 
             return Ok(new PaginatedTasksResponseDto
@@ -479,6 +469,183 @@ public class TasksController : ControllerBase
         }
     }
 
+    [HttpGet("admin/all-tasks")]
+    [Authorize(Roles = "Admin")]
+    public IActionResult GetAllTasks(
+        string? status,
+        int pageNumber = 1,
+        int pageSize = 5,
+        string? search = null)
+    {
+        string normalizedStatus = status?.Trim().ToLowerInvariant() ?? "";
+        search = string.IsNullOrWhiteSpace(search) ? null : search.Trim();
+
+        string statusCondition = normalizedStatus switch
+        {
+            "" or "all" => "1 = 1",
+            "pending" => "T.Status = 'Pending'",
+            "completed" => "T.Status = 'Completed'",
+            "overdue" => "T.DueDate < CAST(GETDATE() AS DATE) AND T.Status <> 'Completed'",
+            _ => ""
+        };
+
+        if (statusCondition == "")
+            return BadRequest("Invalid status filter.");
+
+        if (pageNumber < 1 || pageSize < 1 || pageSize > 100)
+            return BadRequest("Invalid page number or page size.");
+
+        List<DatabaseTasksDto> tasks = new();
+
+        try
+        {
+            _connection.Open();
+
+            string searchCondition = @"
+            (@Search IS NULL
+            OR T.Task_Name LIKE @Search
+            OR CAST(T.TaskId AS NVARCHAR(20)) LIKE @Search)";
+
+            string countQuery = $@"
+            SELECT COUNT(*)
+            FROM dbo.Tasks T
+            WHERE T.IsDeleted = 0
+            AND ({statusCondition})
+            AND {searchCondition}";
+
+            int totalRecords;
+
+            using (SqlCommand countCommand = new SqlCommand(countQuery, _connection))
+            {
+                countCommand.Parameters.AddWithValue(
+                    "@Search",
+                    search == null ? DBNull.Value : $"%{search}%"
+                );
+
+                totalRecords = Convert.ToInt32(countCommand.ExecuteScalar());
+            }
+
+            string query = $@"
+            SELECT T.Task_Name, T.TaskId, T.Emp_Id, T.Pro_Id,
+                   T.Status, U.FullName, T.DueDate, T.Priority
+            FROM dbo.Tasks T
+            LEFT JOIN dbo.Users U ON T.AssignedToUserId = U.UserId
+            WHERE T.IsDeleted = 0
+            AND ({statusCondition})
+            AND {searchCondition}
+            ORDER BY T.TaskId
+            OFFSET @Offset ROWS
+            FETCH NEXT @PageSize ROWS ONLY";
+
+            using (SqlCommand command = new SqlCommand(query, _connection))
+            {
+                command.Parameters.AddWithValue(
+                    "@Search",
+                    search == null ? DBNull.Value : $"%{search}%"
+                );
+                command.Parameters.AddWithValue(
+                    "@Offset",
+                    (pageNumber - 1) * pageSize
+                );
+                command.Parameters.AddWithValue("@PageSize", pageSize);
+
+                using SqlDataReader reader = command.ExecuteReader();
+
+                while (reader.Read())
+                {
+                    tasks.Add(new DatabaseTasksDto
+                    {
+                        Task_Name = reader.GetString(0),
+                        TaskId = reader.GetInt32(1),
+                        EmpId = reader.IsDBNull(2) ? null : reader.GetInt32(2),
+                        Pro_Id = reader.IsDBNull(3) ? null : reader.GetInt32(3),
+                        Status = reader.IsDBNull(4) ? null : reader.GetString(4),
+                        AssignedTo = reader.IsDBNull(5) ? null : reader.GetString(5),
+                        DueDate = reader.IsDBNull(6) ? null : reader.GetDateTime(6),
+                        Priority = reader.IsDBNull(7) ? null : reader.GetString(7)
+                    });
+                }
+            }
+
+            return Ok(new PaginatedTasksResponseDto
+            {
+                Tasks = tasks,
+                TotalRecords = totalRecords,
+                PageNumber = pageNumber,
+                PageSize = pageSize,
+                TotalPages = (int)Math.Ceiling((double)totalRecords / pageSize)
+            });
+        }
+        finally
+        {
+            if (_connection.State == System.Data.ConnectionState.Open)
+                _connection.Close();
+        }
+    }
+
+    [HttpGet("admin/dashboard-summary")]
+    [Authorize(Roles = "Admin")]
+    public IActionResult GetDashboardSummary()
+    {
+        try
+        {
+            _connection.Open();
+
+            string query = @"
+            SELECT
+                (SELECT COUNT(*)
+                 FROM dbo.Tasks
+                 WHERE IsDeleted = 0) AS TotalTasks,
+
+                (SELECT COUNT(*)
+                 FROM dbo.Tasks
+                 WHERE IsDeleted = 0
+                 AND Status = 'Pending') AS PendingTasks,
+
+                (SELECT COUNT(*)
+                 FROM dbo.Tasks
+                 WHERE IsDeleted = 0
+                 AND Status = 'Completed') AS CompletedTasks,
+
+                (SELECT COUNT(*)
+                 FROM dbo.Tasks
+                 WHERE IsDeleted = 0
+                 AND DueDate < CAST(GETDATE() AS DATE)
+                 AND Status <> 'Completed') AS OverdueTasks,
+
+                (SELECT COUNT(*)
+                 FROM dbo.Employee
+                 WHERE IsDeleted = 0) AS TotalEmployees,
+
+                (SELECT COUNT(*)
+                 FROM dbo.Projects
+                 WHERE IsDeleted=0) AS TotalProjects";
+
+            using SqlCommand command = new SqlCommand(query, _connection);
+            using SqlDataReader reader = command.ExecuteReader();
+
+            if (reader.Read())
+            {
+                return Ok(new DashboardSummaryDto
+                {
+                    TotalTasks = reader.GetInt32(0),
+                    PendingTasks = reader.GetInt32(1),
+                    CompletedTasks = reader.GetInt32(2),
+                    OverdueTasks = reader.GetInt32(3),
+                    TotalEmployees = reader.GetInt32(4),
+                    TotalProjects = reader.GetInt32(5)
+                });
+            }
+
+            return Ok(new DashboardSummaryDto());
+        }
+        finally
+        {
+            if (_connection.State == System.Data.ConnectionState.Open)
+                _connection.Close();
+        }
+    }
+
     [HttpPost("database-tasks")]
     public IActionResult AddDatabaseTask(CreateTaskDto taskDto)
     {
@@ -489,23 +656,33 @@ public class TasksController : ControllerBase
         {
             _connection.Open();
 
+            if (TaskNameExists(taskDto.Title))
+                return Conflict("Task name already exists.");
+
             if (!EmployeeExists(taskDto.Emp_Id))
                 return BadRequest("Selected employee does not exist.");
 
             if (!AssignedUserExists(taskDto.AssignedToUserId))
                 return BadRequest("Assigned user does not exist.");
 
+            if (taskDto.AssignedToUserId.HasValue &&
+                taskDto.AssignedToUserId.Value != userId &&
+                !User.IsInRole("Admin"))
+            {
+                return Forbid();
+            }
+
             string query = @"
-                INSERT INTO dbo.Tasks
-                    (Task_Name, Emp_Id, Status, DueDate, Priority,
-                     CreatedByUserId, AssignedToUserId)
-                VALUES
-                    (@Title, @EmpId, @Status, @DueDate, @Priority,
-                     @UserId, @AssignedToUserId)";
+            INSERT INTO dbo.Tasks
+                (Task_Name, Emp_Id, Status, DueDate, Priority,
+                 CreatedByUserId, AssignedToUserId)
+            VALUES
+                (@Title, @EmpId, @Status, @DueDate, @Priority,
+                 @UserId, @AssignedToUserId)";
 
             using SqlCommand command = new SqlCommand(query, _connection);
 
-            command.Parameters.AddWithValue("@Title", taskDto.Title);
+            command.Parameters.AddWithValue("@Title", taskDto.Title.Trim());
             command.Parameters.AddWithValue(
                 "@EmpId",
                 taskDto.Emp_Id.HasValue ? taskDto.Emp_Id.Value : DBNull.Value
@@ -550,27 +727,33 @@ public class TasksController : ControllerBase
             if (!EmployeeExists(taskDto.Emp_Id))
                 return BadRequest("Selected employee does not exist.");
 
+            if (isAdmin && !AssignedUserExists(taskDto.AssignedToUserId))
+                return BadRequest("Assigned user does not exist.");
+
             string query = isAdmin
                 ? @"
-                    UPDATE dbo.Tasks
-                    SET Task_Name = @Title,
-                        Status = @Status,
-                        DueDate = @DueDate,
-                        Priority = @Priority,
-                        Emp_Id = @EmpId
-                    WHERE TaskId = @TaskId"
+                UPDATE dbo.Tasks
+                SET Task_Name = @Title,
+                    Status = @Status,
+                    DueDate = @DueDate,
+                    Priority = @Priority,
+                    Emp_Id = @EmpId,
+                    AssignedToUserId = @AssignedToUserId
+                WHERE TaskId = @TaskId
+                AND IsDeleted = 0"
                 : @"
-                    UPDATE dbo.Tasks
-                    SET Task_Name = @Title,
-                        Status = @Status,
-                        DueDate = @DueDate,
-                        Priority = @Priority,
-                        Emp_Id = @EmpId
-                    WHERE TaskId = @TaskId
-                    AND (
-                        CreatedByUserId = @UserId
-                        OR AssignedToUserId = @UserId
-                    )";
+                UPDATE dbo.Tasks
+                SET Task_Name = @Title,
+                    Status = @Status,
+                    DueDate = @DueDate,
+                    Priority = @Priority,
+                    Emp_Id = @EmpId
+                WHERE TaskId = @TaskId
+                AND IsDeleted = 0
+                AND (
+                    CreatedByUserId = @UserId
+                    OR AssignedToUserId = @UserId
+                )";
 
             using SqlCommand command = new SqlCommand(query, _connection);
 
@@ -590,8 +773,19 @@ public class TasksController : ControllerBase
             );
             command.Parameters.AddWithValue("@TaskId", id);
 
-            if (!isAdmin)
+            if (isAdmin)
+            {
+                command.Parameters.AddWithValue(
+                    "@AssignedToUserId",
+                    taskDto.AssignedToUserId.HasValue
+                        ? taskDto.AssignedToUserId.Value
+                        : DBNull.Value
+                );
+            }
+            else
+            {
                 command.Parameters.AddWithValue("@UserId", userId);
+            }
 
             int rows = command.ExecuteNonQuery();
 
@@ -621,11 +815,15 @@ public class TasksController : ControllerBase
 
             string query = isAdmin
                 ? @"
-                    DELETE FROM dbo.Tasks
-                    WHERE TaskId = @TaskId"
-                : @"
-                    DELETE FROM dbo.Tasks
+                    UPDATE dbo.Tasks
+                    SET IsDeleted = 1
                     WHERE TaskId = @TaskId
+                    AND IsDeleted = 0"
+                : @"
+                    UPDATE dbo.Tasks
+                    SET IsDeleted = 1
+                    WHERE TaskId = @TaskId
+                    AND IsDeleted = 0
                     AND (
                         CreatedByUserId = @UserId
                         OR AssignedToUserId = @UserId
@@ -652,9 +850,132 @@ public class TasksController : ControllerBase
         }
     }
 
-    [HttpGet("test-error")]
-    public IActionResult TestError()
+    [HttpGet("deleted")]
+    [Authorize(Roles = "Admin")]
+    public IActionResult GetDeletedTasks(
+        int pageNumber = 1,
+        int pageSize = 5,
+        string? search = null)
     {
-        throw new Exception("Testing global exception handling");
+        if (pageNumber < 1 || pageSize < 1 || pageSize > 100)
+            return BadRequest("Invalid page number or page size.");
+
+        search = string.IsNullOrWhiteSpace(search) ? null : search.Trim();
+
+        List<DatabaseTasksDto> tasks = new();
+
+        try
+        {
+            _connection.Open();
+
+            string searchCondition = @"
+            (@Search IS NULL
+            OR T.Task_Name LIKE @Search
+            OR CAST(T.TaskId AS NVARCHAR(20)) LIKE @Search)";
+
+            string countQuery = $@"
+            SELECT COUNT(*)
+            FROM dbo.Tasks T
+            WHERE T.IsDeleted = 1
+            AND {searchCondition}";
+
+            int totalRecords;
+
+            using (SqlCommand countCommand = new SqlCommand(countQuery, _connection))
+            {
+                countCommand.Parameters.AddWithValue(
+                    "@Search",
+                    search == null ? DBNull.Value : $"%{search}%"
+                );
+
+                totalRecords = Convert.ToInt32(countCommand.ExecuteScalar());
+            }
+
+            string query = $@"
+            SELECT T.Task_Name, T.TaskId, T.Emp_Id, T.Pro_Id,
+                   T.Status, U.FullName, T.DueDate, T.Priority
+            FROM dbo.Tasks T
+            LEFT JOIN dbo.Users U ON T.AssignedToUserId = U.UserId
+            WHERE T.IsDeleted = 1
+            AND {searchCondition}
+            ORDER BY T.TaskId DESC
+            OFFSET @Offset ROWS
+            FETCH NEXT @PageSize ROWS ONLY";
+
+            using (SqlCommand command = new SqlCommand(query, _connection))
+            {
+                command.Parameters.AddWithValue(
+                    "@Search",
+                    search == null ? DBNull.Value : $"%{search}%"
+                );
+                command.Parameters.AddWithValue(
+                    "@Offset",
+                    (pageNumber - 1) * pageSize
+                );
+                command.Parameters.AddWithValue("@PageSize", pageSize);
+
+                using SqlDataReader reader = command.ExecuteReader();
+
+                while (reader.Read())
+                {
+                    tasks.Add(new DatabaseTasksDto
+                    {
+                        Task_Name = reader.GetString(0),
+                        TaskId = reader.GetInt32(1),
+                        EmpId = reader.IsDBNull(2) ? null : reader.GetInt32(2),
+                        Pro_Id = reader.IsDBNull(3) ? null : reader.GetInt32(3),
+                        Status = reader.IsDBNull(4) ? null : reader.GetString(4),
+                        AssignedTo = reader.IsDBNull(5) ? null : reader.GetString(5),
+                        DueDate = reader.IsDBNull(6) ? null : reader.GetDateTime(6),
+                        Priority = reader.IsDBNull(7) ? null : reader.GetString(7)
+                    });
+                }
+            }
+
+            return Ok(new PaginatedTasksResponseDto
+            {
+                Tasks = tasks,
+                TotalRecords = totalRecords,
+                PageNumber = pageNumber,
+                PageSize = pageSize,
+                TotalPages = (int)Math.Ceiling((double)totalRecords / pageSize)
+            });
+        }
+        finally
+        {
+            if (_connection.State == System.Data.ConnectionState.Open)
+                _connection.Close();
+        }
+    }
+
+    [HttpPut("{id}/restore")]
+    [Authorize(Roles = "Admin")]
+    public IActionResult RestoreTask(int id)
+    {
+        try
+        {
+            _connection.Open();
+
+            string query = @"
+            UPDATE dbo.Tasks
+            SET IsDeleted = 0
+            WHERE TaskId = @TaskId
+            AND IsDeleted = 1";
+
+            using SqlCommand command = new SqlCommand(query, _connection);
+            command.Parameters.AddWithValue("@TaskId", id);
+
+            int rows = command.ExecuteNonQuery();
+
+            if (rows == 0)
+                return NotFound("Deleted task not found.");
+
+            return Ok("Task restored successfully!");
+        }
+        finally
+        {
+            if (_connection.State == System.Data.ConnectionState.Open)
+                _connection.Close();
+        }
     }
 }
